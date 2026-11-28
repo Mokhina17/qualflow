@@ -67,6 +67,12 @@ Start the app:
 Streamlit prints a local URL (usually `http://localhost:8501`). Stop the server
 with Ctrl+C in the terminal.
 
+After clicking **Run Coding**, look for `qualflow.gemini` in the Streamlit
+terminal. The logs show the model, request stage, and attempt number, followed
+by a response time or an error. HTTP failures include the status code, and
+retries include the wait time. These logs omit API keys, transcript text, and
+model output.
+
 ## Typical workflow
 
 1. Select the schema in the sidebar.

@@ -1,5 +1,6 @@
 import streamlit as st
 import json
+import logging
 import os
 import random
 import re
@@ -10,6 +11,14 @@ from datetime import datetime
 from pathlib import Path
 from openai import APIStatusError, OpenAI, OpenAIError
 from dotenv import load_dotenv
+
+logger = logging.getLogger("qualflow.gemini")
+logger.setLevel(logging.INFO)
+logger.propagate = False
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logger.addHandler(handler)
 
 load_dotenv()
 
@@ -203,7 +212,12 @@ def validate_response_segments(result: dict, transcript: str, source_units: list
         if response_ids[0] <= last_response_id:
             raise ValueError("Response segments must be in transcript order and cannot overlap.")
         if context_ids and context_ids[-1] >= response_ids[0]:
-            raise ValueError(f"Context for response segment {index} must precede its response.")
+            preceding_context_ids = [unit_id for unit_id in context_ids if unit_id < response_ids[0]]
+            logger.warning(
+                "Dropped %d context unit(s) at or after the start of response segment %d",
+                len(context_ids) - len(preceding_context_ids), index
+            )
+            context_ids = preceding_context_ids
         if used_response_ids.intersection(context_ids):
             raise ValueError(f"Context for response segment {index} overlaps another response.")
 
@@ -219,13 +233,20 @@ def validate_response_segments(result: dict, transcript: str, source_units: list
 
     return segments
 
-def create_completion(**request):
+def create_completion(operation, **request):
     retryable_statuses = {408, 429, 500, 502, 503, 504}
     for attempt in range(3):
+        logger.info("Sending %s request (model=%s, attempt=%d/3)", operation, request["model"], attempt + 1)
+        started = time.monotonic()
         try:
-            return client.chat.completions.create(**request)
+            response = client.chat.completions.create(**request)
         except APIStatusError as e:
-            if e.status_code not in retryable_statuses or attempt == 2:
+            will_retry = e.status_code in retryable_statuses and attempt < 2
+            logger.warning(
+                "Gemini returned HTTP %d for %s after %.2fs (retry=%s)",
+                e.status_code, operation, time.monotonic() - started, will_retry
+            )
+            if not will_retry:
                 raise
 
             delay = 2 ** attempt + random.uniform(0, 0.5)
@@ -235,7 +256,17 @@ def create_completion(**request):
                     delay = max(delay, min(float(retry_after), 30))
                 except ValueError:
                     pass
+            logger.info("Retrying %s in %.2fs", operation, delay)
             time.sleep(delay)
+        except OpenAIError as e:
+            logger.error(
+                "%s request failed after %.2fs (%s)",
+                operation, time.monotonic() - started, type(e).__name__
+            )
+            raise
+        else:
+            logger.info("Gemini responded to %s in %.2fs", operation, time.monotonic() - started)
+            return response
 
 def extract_relevant_segments(transcript: str, schema: dict, interviewee_label: str) -> list[dict]:
     source_units = build_source_units(transcript)
@@ -248,7 +279,7 @@ The interviewee is identified by this name or label as it appears in the transcr
 The transcript is split into numbered source units. Select only units clearly attributable to the interviewee and relevant to the schema.
 Exclude interviewer speech and unrelated content. Make one segment per coherent response by grouping source units; units may be non-adjacent when interviewer or irrelevant text lies between them.
 Do not output, quote, or paraphrase any transcript text. Use only the source unit IDs.
-For each segment, return "response_unit_ids" as a unique ordered list of IDs, excluding interviewer and irrelevant units. Include preceding interviewer question IDs as "context_unit_ids" when useful, otherwise use an empty list.
+For each segment, return "response_unit_ids" as a unique ordered list of IDs, excluding interviewer and irrelevant units. Include interviewer question IDs as "context_unit_ids" only when useful and strictly smaller than the first response unit ID. Otherwise use an empty list.
 If no response is clearly attributable to the interviewee or relevant to the schema, return an empty segments list.
 
 Schema:
@@ -262,6 +293,7 @@ Return only a JSON object with a "segments" array. Each item must have "response
     ]
     user = f"Numbered transcript source units (JSON-encoded):\n{json.dumps(source_text, ensure_ascii=False)}"
     response = create_completion(
+        "segment extraction",
         model=MODEL,
         messages=[
             {"role": "system", "content": system},
@@ -306,6 +338,7 @@ Target response to code:
 """
 
     resp = create_completion(
+        "segment coding",
         model=MODEL,
         messages=[
             {"role": "system", "content": system},
